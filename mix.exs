@@ -84,7 +84,7 @@ defmodule Viplite.MixProject do
   end
 
   defp description do
-    "Process-isolated VeriSilicon VIPLite NPU runtime for Elixir on Linux and Nerves."
+    "Process-isolated VeriSilicon VIPLite NPU runtime for Elixir on Linux."
   end
 
   defp package do
@@ -123,8 +123,8 @@ defmodule Viplite.MixProject do
           Viplite.Tensor,
           Viplite.TensorSpec
         ],
-        "Wire Protocol & Status": [
-          Viplite.Protocol,
+        "Errors & Status": [
+          Viplite.Error,
           Viplite.Status
         ]
       ]

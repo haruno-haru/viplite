@@ -1,15 +1,21 @@
 /*
- * mock_viplite_lib.c - Test-only mock shared library implementing the exact
- * verified VIPLite 2.0 C ABI for end-to-end viplite_port integration tests.
+ * mock_viplite_lib.c - Test-only mock shared library implementing the
+ * VeriSilicon VIPLite 2.0 C ABI for end-to-end viplite_port integration tests.
  *
  * Copyright (c) 2026 Haruno Haru
  * Licensed under the MIT License.
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 typedef void *vip_network;
 typedef void *vip_buffer;
@@ -37,7 +43,9 @@ _Static_assert(sizeof(mock_buffer_params_t) == 48, "48-byte VIPLite params ABI")
 
 typedef struct {
     uint32_t size;
+    uint32_t mapped_size;
     uint8_t *data;
+    int mapped;
     int flush_count;
     int invalidate_count;
     int from_fd;
@@ -45,6 +53,7 @@ typedef struct {
 
 typedef struct {
     int prepared;
+    int variant; /* 0=default, 1=symm, 2=fail_prepare, 3=bad_dims, 4=long_names, 5=core4 */
     uint32_t timeout_ms;
     uint32_t device_index;
     mock_buf_t *in_buf;
@@ -101,6 +110,19 @@ vip_status_e vip_create_network(const void *data, uint32_t size, vip_enum type, 
     if (!m) {
         return -5;
     }
+    if (size >= 8) {
+        if (memcmp(bytes + 4, "SYMM", 4) == 0) {
+            m->variant = 1;
+        } else if (memcmp(bytes + 4, "PREP", 4) == 0) {
+            m->variant = 2;
+        } else if (memcmp(bytes + 4, "BDIM", 4) == 0) {
+            m->variant = 3;
+        } else if (memcmp(bytes + 4, "LONG", 4) == 0) {
+            m->variant = 4;
+        } else if (memcmp(bytes + 4, "COR4", 4) == 0) {
+            m->variant = 5;
+        }
+    }
     *net = m;
     return 0;
 }
@@ -125,6 +147,7 @@ vip_status_e vip_query_network(vip_network net, vip_enum prop, void *value) {
     if (!net || !value) {
         return -3;
     }
+    mock_net_t *m = (mock_net_t *)net;
     switch (prop) {
         case 1: /* INPUT_COUNT */
             *(uint32_t *)value = 1u;
@@ -133,20 +156,33 @@ vip_status_e vip_query_network(vip_network net, vip_enum prop, void *value) {
             *(uint32_t *)value = 1u;
             return 0;
         case 3: /* NETWORK_NAME */
-            memset(value, 0, 64);
-            memcpy(value, "mock_conv_fp16", 14);
+            if (m->variant == 4) {
+                memset(value, 'N', 300);
+                ((char *)value)[300] = '\0';
+            } else {
+                memset(value, 0, 64);
+                memcpy(value, m->variant == 1 ? "mock_symm" : "mock_conv_fp16",
+                       m->variant == 1 ? 9 : 14);
+            }
             return 0;
         case 6: /* MEMORY_POOL_SIZE */
             *(uint32_t *)value = 4096u;
             return 0;
-        case 7: { /* PROFILING */
+        case 7: { /* PROFILING - write 64 bytes like VIPLite 2.x extended struct */
             uint32_t *prof = (uint32_t *)value;
             prof[0] = 24u;
             prof[1] = 7635u;
+            for (int i = 2; i < 16; i++) {
+                prof[i] = 0x5A5A5A5Au;
+            }
             return 0;
         }
-        case 8: /* CORE_COUNT (1 byte) */
-            *(uint8_t *)value = 1u;
+        case 8: /* CORE_COUNT */
+            if (m->variant == 5) {
+                *(uint32_t *)value = 2u;
+            } else {
+                *(uint8_t *)value = 1u;
+            }
             return 0;
         default:
             return -3;
@@ -157,19 +193,42 @@ vip_status_e vip_query_input(vip_network net, uint32_t idx, vip_enum prop, void 
     if (!net || idx != 0 || !value) {
         return -3;
     }
+    mock_net_t *m = (mock_net_t *)net;
     switch (prop) {
-        case 0: *(uint32_t *)value = 2u; return 0; /* AFFINE */
-        case 1: *(uint32_t *)value = 4u; return 0;
+        case 0:
+            *(uint32_t *)value = (m->variant == 1) ? 3u : 2u; /* AFFINE_SYMMETRIC or AFFINE */
+            return 0;
+        case 1:
+            *(uint32_t *)value = (m->variant == 3) ? 9u : 4u;
+            return 0;
         case 2: {
+            if (m->variant == 3) {
+                /* Must never be queried when num_of_dims > VIPLITE_MAX_DIMS */
+                abort();
+            }
             uint32_t *d = (uint32_t *)value;
             d[0] = 4; d[1] = 2; d[2] = 1; d[3] = 1;
             return 0;
         }
-        case 3: *(uint32_t *)value = 2u; return 0; /* UINT8 */
-        case 5: *(float *)value = 0.0039215688f; return 0;
-        case 6: *(int32_t *)value = 0; return 0;
-        case 7: strcpy((char *)value, "input_0"); return 0;
-        default: return -3;
+        case 3:
+            *(uint32_t *)value = (m->variant == 1) ? 3u : 2u; /* INT8 or UINT8 */
+            return 0;
+        case 5:
+            *(float *)value = (m->variant == 1) ? 0.015625f : 0.0039215688f;
+            return 0;
+        case 6:
+            *(int32_t *)value = 0;
+            return 0;
+        case 7:
+            if (m->variant == 4) {
+                memset(value, 'I', 300);
+                ((char *)value)[300] = '\0';
+            } else {
+                strcpy((char *)value, "input_0");
+            }
+            return 0;
+        default:
+            return -3;
     }
 }
 
@@ -177,18 +236,33 @@ vip_status_e vip_query_output(vip_network net, uint32_t idx, vip_enum prop, void
     if (!net || idx != 0 || !value) {
         return -3;
     }
+    mock_net_t *m = (mock_net_t *)net;
     switch (prop) {
-        case 0: *(uint32_t *)value = 1u; return 0; /* DFP */
-        case 1: *(uint32_t *)value = 2u; return 0;
+        case 0:
+            *(uint32_t *)value = (m->variant == 1) ? 3u : 1u; /* AFFINE_SYMMETRIC or DFP */
+            return 0;
+        case 1:
+            *(uint32_t *)value = 2u;
+            return 0;
         case 2: {
             uint32_t *d = (uint32_t *)value;
             d[0] = 8; d[1] = 1;
             return 0;
         }
-        case 3: *(uint32_t *)value = 3u; return 0; /* INT8 */
-        case 4: *(int32_t *)value = 4; return 0;
-        case 7: strcpy((char *)value, "output_0"); return 0;
-        default: return -3;
+        case 3:
+            *(uint32_t *)value = 3u; /* INT8 */
+            return 0;
+        case 4:
+            *(int32_t *)value = 4;
+            return 0;
+        case 5:
+            *(float *)value = 0.03125f;
+            return 0;
+        case 7:
+            strcpy((char *)value, "output_0");
+            return 0;
+        default:
+            return -3;
     }
 }
 
@@ -217,15 +291,37 @@ vip_status_e vip_create_buffer(mock_buffer_params_t *params, uint32_t param_size
 
 vip_status_e vip_create_buffer_from_fd(mock_buffer_params_t *params, uint32_t fd,
                                        uint32_t mem_size, vip_buffer *buf) {
-    (void)fd;
     if (!params || !buf || mem_size == 0) {
         return -3;
     }
-    vip_status_e st = vip_create_buffer(params, sizeof(*params), buf);
-    if (st == 0) {
-        ((mock_buf_t *)(*buf))->from_fd = 1;
+    uint32_t elem_bytes = (params->data_format == 1u) ? 2u : 1u;
+    uint32_t total = elem_bytes;
+    for (uint32_t i = 0; i < params->num_of_dims; i++) {
+        total *= params->sizes[i];
     }
-    return st;
+    if (mem_size < total) {
+        return -3;
+    }
+
+    void *ptr = mmap(NULL, mem_size, PROT_READ | PROT_WRITE, MAP_SHARED, (int)fd, 0);
+    if (ptr == MAP_FAILED) {
+        ptr = mmap(NULL, mem_size, PROT_READ, MAP_SHARED, (int)fd, 0);
+        if (ptr == MAP_FAILED) {
+            return -9; /* VIP_ERROR_IO */
+        }
+    }
+
+    mock_buf_t *b = (mock_buf_t *)calloc(1, sizeof(mock_buf_t));
+    if (!b) {
+        munmap(ptr, mem_size);
+        return -5;
+    }
+    b->size = total;
+    b->mapped_size = mem_size;
+    b->data = (uint8_t *)ptr;
+    b->from_fd = 1;
+    *buf = b;
+    return 0;
 }
 
 uint32_t vip_get_buffer_size(vip_buffer buf) {
@@ -233,11 +329,20 @@ uint32_t vip_get_buffer_size(vip_buffer buf) {
 }
 
 void *vip_map_buffer(vip_buffer buf) {
-    return buf ? ((mock_buf_t *)buf)->data : NULL;
+    if (!buf) {
+        return NULL;
+    }
+    mock_buf_t *b = (mock_buf_t *)buf;
+    b->mapped = 1;
+    return b->data;
 }
 
 vip_status_e vip_unmap_buffer(vip_buffer buf) {
-    return buf ? 0 : -3;
+    if (!buf) {
+        return -3;
+    }
+    ((mock_buf_t *)buf)->mapped = 0;
+    return 0;
 }
 
 vip_status_e vip_flush_buffer(vip_buffer buf, vip_enum type) {
@@ -246,6 +351,10 @@ vip_status_e vip_flush_buffer(vip_buffer buf, vip_enum type) {
     }
     mock_buf_t *b = (mock_buf_t *)buf;
     if (type == 1u) {
+        /* For non-DMA-BUF buffers, enforce flush-before-unmap driver requirement */
+        if (!b->from_fd && !b->mapped) {
+            return -1;
+        }
         b->flush_count++;
         return 0;
     }
@@ -260,7 +369,11 @@ vip_status_e vip_prepare_network(vip_network net) {
     if (!net) {
         return -7;
     }
-    ((mock_net_t *)net)->prepared = 1;
+    mock_net_t *m = (mock_net_t *)net;
+    if (m->variant == 2) {
+        return -7;
+    }
+    m->prepared = 1;
     return 0;
 }
 
@@ -301,7 +414,15 @@ vip_status_e vip_run_network(vip_network net) {
 }
 
 vip_status_e vip_finish_network(vip_network net) {
-    return net ? 0 : -7;
+    if (!net) {
+        return -7;
+    }
+    mock_net_t *m = (mock_net_t *)net;
+    /* Catch invalid vip_finish_network calls on unprepared networks */
+    if (!m->prepared) {
+        abort();
+    }
+    return 0;
 }
 
 vip_status_e vip_destroy_network(vip_network net) {
@@ -312,7 +433,13 @@ vip_status_e vip_destroy_network(vip_network net) {
 vip_status_e vip_destroy_buffer(vip_buffer buf) {
     mock_buf_t *b = (mock_buf_t *)buf;
     if (b) {
-        free(b->data);
+        if (b->from_fd) {
+            if (b->data && b->mapped_size > 0) {
+                munmap(b->data, b->mapped_size);
+            }
+        } else {
+            free(b->data);
+        }
         free(b);
     }
     return 0;

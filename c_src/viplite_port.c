@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -31,16 +32,23 @@
 #include <unistd.h>
 
 #ifdef __linux__
-#include <sys/syscall.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #endif
 
-/* Protocol constants */
-#define VIPLITE_PROTOCOL_VERSION 1u
-#define VIPLITE_MAX_FRAME_BYTES  (256u * 1024u * 1024u)
-#define VIPLITE_MAX_NETWORKS     64u
-#define VIPLITE_MAX_DIMS         6u
-#define VIPLITE_MAX_DEVICES      16u
-#define VIPLITE_NAME_BUF_SIZE    128u
+/* Protocol and resource limits */
+#define VIPLITE_PROTOCOL_VERSION         1u
+#define VIPLITE_MAX_FRAME_BYTES          (256u * 1024u * 1024u)
+#define VIPLITE_REQ_BUF_SHRINK_THRESHOLD (1024u * 1024u)
+#define VIPLITE_MAX_NETWORKS             64u
+#define VIPLITE_MAX_TENSORS              256u
+#define VIPLITE_MAX_DMABUF_FDS           64u
+#define VIPLITE_MAX_DIMS                 6u
+#define VIPLITE_MAX_DEVICES              16u
+#define VIPLITE_MAX_COMPANIONS           4u
+#define VIPLITE_NAME_BUF_SIZE            256u
+#define VIPLITE_NAME_STAGE_SIZE          1024u
 
 /* Request opcodes */
 enum {
@@ -53,6 +61,12 @@ enum {
     OP_INFER_DMABUF        = 0x07,
     OP_NETWORK_INFO        = 0x08,
     OP_SHUTDOWN            = 0x09
+};
+
+/* Tensor transport kinds for mixed binary / DMA-BUF inference */
+enum {
+    TENSOR_KIND_BINARY = 0,
+    TENSOR_KIND_DMABUF = 1
 };
 
 /* Response status codes */
@@ -81,7 +95,8 @@ typedef int32_t vip_status_t;
 typedef uint32_t vip_enum_t;
 
 enum {
-    VIP_SUCCESS = 0
+    VIP_SUCCESS               = 0,
+    VIP_ERROR_INVALID_NETWORK = -7
 };
 
 enum {
@@ -123,7 +138,8 @@ enum {
 enum {
     VIP_BUFFER_QUANTIZE_NONE                = 0,
     VIP_BUFFER_QUANTIZE_DYNAMIC_FIXED_POINT = 1,
-    VIP_BUFFER_QUANTIZE_TF_ASYMM            = 2
+    VIP_BUFFER_QUANTIZE_TF_ASYMM            = 2,
+    VIP_BUFFER_QUANTIZE_AFFINE_SYMMETRIC    = 3
 };
 
 enum {
@@ -156,6 +172,12 @@ typedef struct {
     uint32_t total_cycle;
 } viplite_profiling_data_t;
 
+/* Padded staging union so VIPLite 2.x extended profiling structs cannot overflow stack */
+typedef union {
+    viplite_profiling_data_t v1;
+    uint8_t raw[256];
+} viplite_profiling_buf_t;
+
 /* Function pointer types for dynamic symbol resolution */
 typedef uint32_t (*fn_vip_get_version_t)(void);
 typedef vip_status_t (*fn_vip_init_t)(void);
@@ -185,7 +207,8 @@ typedef vip_status_t (*fn_vip_destroy_buffer_t)(vip_buffer_t buffer);
 
 typedef struct {
     void *dl_handle;
-    void *hal_handle;
+    void *companion_handles[VIPLITE_MAX_COMPANIONS];
+    size_t companion_count;
     bool loaded;
     bool initialized;
     char library_path[PATH_MAX];
@@ -225,6 +248,7 @@ typedef struct {
 
 typedef struct {
     bool in_use;
+    bool prepared;
     uint32_t id;
     vip_network_t handle;
     char name[VIPLITE_NAME_BUF_SIZE];
@@ -239,7 +263,9 @@ typedef struct {
 typedef struct {
     int in_fd;
     int out_fd;
+    int fd_sock;
     char configured_lib_path[PATH_MAX];
+    char fd_socket_path[PATH_MAX];
     viplite_driver_t drv;
     viplite_network_slot_t networks[VIPLITE_MAX_NETWORKS];
     uint32_t next_network_id;
@@ -259,6 +285,13 @@ typedef struct {
         memcpy(&(dst), &sym_, sizeof(dst));          \
     } while (0)
 
+static volatile sig_atomic_t g_terminate_requested = 0;
+
+static void handle_terminate_signal(int sig) {
+    (void)sig;
+    g_terminate_requested = 1;
+}
+
 /* ========================================================================= */
 /* Byte buffer & endian helpers                                              */
 /* ========================================================================= */
@@ -273,15 +306,6 @@ static uint32_t read_be32(const uint8_t *p) {
            ((uint32_t)p[2] << 8) |
            (uint32_t)p[3];
 }
-
-#ifdef __linux__
-static int32_t read_be_i32(const uint8_t *p) {
-    uint32_t u = read_be32(p);
-    int32_t v;
-    memcpy(&v, &u, sizeof(v));
-    return v;
-}
-#endif
 
 static void write_be16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)((v >> 8) & 0xFFu);
@@ -318,12 +342,16 @@ static bool bb_reserve(byte_buf_t *b, size_t extra) {
         return false;
     }
     size_t needed = b->len + extra;
+    if (needed > VIPLITE_MAX_FRAME_BYTES) {
+        b->oom = true;
+        return false;
+    }
     if (needed <= b->cap) {
         return true;
     }
     size_t new_cap = b->cap == 0 ? 256 : b->cap;
     while (new_cap < needed) {
-        if (new_cap > SIZE_MAX / 2) {
+        if (new_cap > VIPLITE_MAX_FRAME_BYTES / 2) {
             new_cap = needed;
             break;
         }
@@ -401,12 +429,18 @@ static void bb_put_str16(byte_buf_t *b, const char *s) {
 static int read_exact(int fd, uint8_t *buf, size_t len) {
     size_t got = 0;
     while (got < len) {
+        if (g_terminate_requested) {
+            return -1;
+        }
         ssize_t n = read(fd, buf + got, len - got);
         if (n == 0) {
             return got == 0 ? 0 : -1;
         }
         if (n < 0) {
             if (errno == EINTR) {
+                if (g_terminate_requested) {
+                    return -1;
+                }
                 continue;
             }
             return -1;
@@ -422,6 +456,9 @@ static bool write_exact(int fd, const uint8_t *buf, size_t len) {
         ssize_t n = write(fd, buf + sent, len - sent);
         if (n < 0) {
             if (errno == EINTR) {
+                if (g_terminate_requested) {
+                    return false;
+                }
                 continue;
             }
             return false;
@@ -459,6 +496,14 @@ static bool send_error(int out_fd, uint32_t req_id, uint8_t err_code,
     return ok;
 }
 
+static bool send_response_buf(int out_fd, uint32_t req_id, const byte_buf_t *b) {
+    if (b->oom || b->len > VIPLITE_MAX_FRAME_BYTES) {
+        return send_error(out_fd, req_id, RES_ERR_OUT_OF_MEMORY, 0,
+                          "Response frame exceeds limit or out of memory");
+    }
+    return send_frame(out_fd, b->data, b->len);
+}
+
 /* ========================================================================= */
 /* Dynamic VIPLite library loading                                           */
 /* ========================================================================= */
@@ -474,17 +519,39 @@ static void set_error_msg(char *dst, size_t dst_size, const char *src) {
     snprintf(dst, dst_size, "%s", src);
 }
 
-static void *try_dlopen_candidate(const char *path, void **out_hal_handle) {
-    *out_hal_handle = NULL;
+static void close_companion_handles(void **handles, size_t count) {
+    for (size_t i = count; i > 0; i--) {
+        if (handles[i - 1]) {
+            dlclose(handles[i - 1]);
+            handles[i - 1] = NULL;
+        }
+    }
+}
+
+static void *try_dlopen_candidate(const char *path,
+                                  void **out_companions,
+                                  size_t *out_companion_count,
+                                  char *err_buf,
+                                  size_t err_buf_size) {
+    *out_companion_count = 0;
+
+    (void)dlerror();
     void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
     if (h) {
         return h;
     }
 
+    /* Immediately copy dlerror() into a local stack buffer before any other dl* call */
+    char local_err[256] = {0};
+    const char *e = dlerror();
+    if (e) {
+        snprintf(local_err, sizeof(local_err), "%s", e);
+    }
+
     /*
      * If path includes a directory component (e.g. /opt/npu/lib/libNBGlinker.so),
-     * try pre-opening companion HAL/user libraries in the same directory so
-     * DT_NEEDED dependencies resolve even without LD_LIBRARY_PATH.
+     * pre-open companion HAL/user libraries cumulatively in the same directory so
+     * multi-library DT_NEEDED chains resolve even without LD_LIBRARY_PATH.
      */
     const char *slash = strrchr(path, '/');
     if (slash && slash > path) {
@@ -493,25 +560,47 @@ static void *try_dlopen_candidate(const char *path, void **out_hal_handle) {
             "libVIPhal.so",
             "libVIPuser.so"
         };
+        void *opened[VIPLITE_MAX_COMPANIONS];
+        size_t n_opened = 0;
+        memset(opened, 0, sizeof(opened));
+
         for (size_t i = 0; i < sizeof(companions) / sizeof(companions[0]); i++) {
+            if (n_opened >= VIPLITE_MAX_COMPANIONS) {
+                break;
+            }
             char comp_path[PATH_MAX];
             int written = snprintf(comp_path, sizeof(comp_path), "%.*s/%s",
                                    (int)dir_len, path, companions[i]);
             if (written > 0 && (size_t)written < sizeof(comp_path)) {
                 struct stat st;
                 if (stat(comp_path, &st) == 0) {
-                    void *hal = dlopen(comp_path, RTLD_LAZY | RTLD_GLOBAL);
-                    if (hal) {
+                    (void)dlerror();
+                    void *comp = dlopen(comp_path, RTLD_LAZY | RTLD_GLOBAL);
+                    if (comp) {
+                        opened[n_opened++] = comp;
+                        (void)dlerror();
                         h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
                         if (h) {
-                            *out_hal_handle = hal;
+                            for (size_t k = 0; k < n_opened; k++) {
+                                out_companions[k] = opened[k];
+                            }
+                            *out_companion_count = n_opened;
                             return h;
                         }
-                        dlclose(hal);
+                        const char *retry_err = dlerror();
+                        if (retry_err) {
+                            snprintf(local_err, sizeof(local_err), "%s", retry_err);
+                        }
                     }
                 }
             }
         }
+
+        close_companion_handles(opened, n_opened);
+    }
+
+    if (err_buf && err_buf_size > 0 && err_buf[0] == '\0' && local_err[0] != '\0') {
+        snprintf(err_buf, err_buf_size, "%s", local_err);
     }
     return NULL;
 }
@@ -523,7 +612,7 @@ static uint8_t ensure_driver_ready(worker_state_t *st) {
     }
 
     if (!d->loaded) {
-        const char *candidates[12];
+        const char *candidates[16];
         char custom_buf[4][PATH_MAX];
         size_t n_cand = 0;
 
@@ -554,36 +643,43 @@ static uint8_t ensure_driver_ready(worker_state_t *st) {
             candidates[n_cand++] = "libVIPlite.so";
             candidates[n_cand++] = "/usr/lib/libNBGlinker.so";
             candidates[n_cand++] = "/usr/lib/aarch64-linux-gnu/libNBGlinker.so";
+            candidates[n_cand++] = "/usr/lib/arm-linux-gnueabihf/libNBGlinker.so";
+            candidates[n_cand++] = "/usr/lib/x86_64-linux-gnu/libNBGlinker.so";
+            candidates[n_cand++] = "/usr/local/lib/libNBGlinker.so";
             candidates[n_cand++] = "/usr/lib/libVIPlite.so";
             candidates[n_cand++] = "/usr/lib/aarch64-linux-gnu/libVIPlite.so";
+            candidates[n_cand++] = "/usr/lib/arm-linux-gnueabihf/libVIPlite.so";
+            candidates[n_cand++] = "/usr/lib/x86_64-linux-gnu/libVIPlite.so";
+            candidates[n_cand++] = "/usr/local/lib/libVIPlite.so";
         }
 
         void *handle = NULL;
-        void *hal_handle = NULL;
+        void *companions[VIPLITE_MAX_COMPANIONS];
+        size_t companion_count = 0;
+        memset(companions, 0, sizeof(companions));
         const char *chosen = NULL;
-        const char *last_dlerr = NULL;
+        char first_dlerr[256] = {0};
 
         for (size_t i = 0; i < n_cand; i++) {
-            (void)dlerror();
-            handle = try_dlopen_candidate(candidates[i], &hal_handle);
+            handle = try_dlopen_candidate(candidates[i], companions, &companion_count,
+                                          first_dlerr, sizeof(first_dlerr));
             if (handle) {
                 chosen = candidates[i];
                 break;
-            }
-            const char *err = dlerror();
-            if (err && !last_dlerr) {
-                last_dlerr = err;
             }
         }
 
         if (!handle) {
             set_error_msg(d->last_error, sizeof(d->last_error),
-                          last_dlerr ? last_dlerr : "VIPLite shared library not found");
+                          first_dlerr[0] != '\0' ? first_dlerr : "VIPLite shared library not found");
             return RES_ERR_LIBRARY_NOT_FOUND;
         }
 
         d->dl_handle = handle;
-        d->hal_handle = hal_handle;
+        for (size_t i = 0; i < companion_count; i++) {
+            d->companion_handles[i] = companions[i];
+        }
+        d->companion_count = companion_count;
         snprintf(d->library_path, sizeof(d->library_path), "%s", chosen);
 
         LOAD_SYM(d->vip_get_version, handle, "vip_get_version");
@@ -617,13 +713,11 @@ static uint8_t ensure_driver_ready(worker_state_t *st) {
             !d->vip_set_input || !d->vip_set_output ||
             !d->vip_run_network || !d->vip_finish_network ||
             !d->vip_destroy_network || !d->vip_destroy_buffer) {
+            dlclose(handle);
+            close_companion_handles(companions, companion_count);
+            memset(d, 0, sizeof(*d));
             set_error_msg(d->last_error, sizeof(d->last_error),
                           "Required VIPLite symbols missing from shared library");
-            dlclose(handle);
-            if (hal_handle) {
-                dlclose(hal_handle);
-            }
-            memset(d, 0, sizeof(*d));
             return RES_ERR_SYMBOL_MISSING;
         }
 
@@ -655,7 +749,7 @@ static void free_network_slot(viplite_driver_t *d, viplite_network_slot_t *slot)
     }
 
     if (slot->handle && d->initialized) {
-        if (d->vip_finish_network) {
+        if (slot->prepared && d->vip_finish_network) {
             (void)d->vip_finish_network(slot->handle);
         }
         if (d->vip_destroy_network) {
@@ -698,10 +792,8 @@ static void shutdown_driver(worker_state_t *st) {
         dlclose(st->drv.dl_handle);
         st->drv.dl_handle = NULL;
     }
-    if (st->drv.hal_handle) {
-        dlclose(st->drv.hal_handle);
-        st->drv.hal_handle = NULL;
-    }
+    close_companion_handles(st->drv.companion_handles, st->drv.companion_count);
+    st->drv.companion_count = 0;
     st->drv.loaded = false;
 }
 
@@ -740,8 +832,9 @@ static vip_status_t query_and_create_tensor(viplite_driver_t *d, vip_network_t n
     if (st != VIP_SUCCESS) {
         return st;
     }
-    if (p->num_of_dims > VIPLITE_MAX_DIMS) {
-        p->num_of_dims = VIPLITE_MAX_DIMS;
+    /* Reject invalid or oversized dimension counts BEFORE querying sizes array */
+    if (p->num_of_dims == 0 || p->num_of_dims > VIPLITE_MAX_DIMS) {
+        return VIP_ERROR_INVALID_NETWORK;
     }
     st = query_fn(net, index, VIP_BUFFER_PROP_SIZES_OF_DIMENSION, p->sizes);
     if (st != VIP_SUCCESS) {
@@ -760,12 +853,16 @@ static vip_status_t query_and_create_tensor(viplite_driver_t *d, vip_network_t n
                        &p->quant_data.affine.scale);
         (void)query_fn(net, index, VIP_BUFFER_PROP_TF_ZERO_POINT,
                        &p->quant_data.affine.zero_point);
+    } else if (p->quant_format == VIP_BUFFER_QUANTIZE_AFFINE_SYMMETRIC) {
+        (void)query_fn(net, index, VIP_BUFFER_PROP_TF_SCALE,
+                       &p->quant_data.affine.scale);
+        p->quant_data.affine.zero_point = 0;
     }
 
-    char name_buf[VIPLITE_NAME_BUF_SIZE];
+    char name_buf[VIPLITE_NAME_STAGE_SIZE];
     memset(name_buf, 0, sizeof(name_buf));
     if (query_fn(net, index, VIP_BUFFER_PROP_NAME, name_buf) == VIP_SUCCESS) {
-        name_buf[VIPLITE_NAME_BUF_SIZE - 1] = '\0';
+        name_buf[sizeof(name_buf) - 1] = '\0';
         snprintf(out->name, sizeof(out->name), "%s", name_buf);
     } else {
         snprintf(out->name, sizeof(out->name), "%s_%u",
@@ -784,10 +881,10 @@ static vip_status_t query_and_create_tensor(viplite_driver_t *d, vip_network_t n
         void *ptr = d->vip_map_buffer(out->buffer);
         if (ptr) {
             memset(ptr, 0, out->byte_size);
-            (void)d->vip_unmap_buffer(out->buffer);
             if (d->vip_flush_buffer) {
                 (void)d->vip_flush_buffer(out->buffer, VIP_BUFFER_OPER_TYPE_FLUSH);
             }
+            (void)d->vip_unmap_buffer(out->buffer);
         }
     }
 
@@ -807,13 +904,16 @@ static void encode_tensor_spec(byte_buf_t *b, const viplite_tensor_t *t) {
     bb_put_u32(b, t->params.quant_format);
 
     int32_t fp_pos = 0;
-    float scale = 0.0f;
+    float scale = 1.0f;
     int32_t zero_point = 0;
     if (t->params.quant_format == VIP_BUFFER_QUANTIZE_DYNAMIC_FIXED_POINT) {
         fp_pos = t->params.quant_data.dfp.fixed_point_pos;
     } else if (t->params.quant_format == VIP_BUFFER_QUANTIZE_TF_ASYMM) {
         scale = t->params.quant_data.affine.scale;
         zero_point = t->params.quant_data.affine.zero_point;
+    } else if (t->params.quant_format == VIP_BUFFER_QUANTIZE_AFFINE_SYMMETRIC) {
+        scale = t->params.quant_data.affine.scale;
+        zero_point = 0;
     }
     bb_put_i32(b, fp_pos);
     bb_put_f32(b, scale);
@@ -847,7 +947,7 @@ static bool handle_ping(worker_state_t *st, uint32_t req_id) {
     bb_put_u32(&b, req_id);
     bb_put_u8(&b, (st->drv.loaded && st->drv.initialized) ? 1u : 0u);
     bb_put_u32(&b, VIPLITE_PROTOCOL_VERSION);
-    bool ok = !b.oom && send_frame(st->out_fd, b.data, b.len);
+    bool ok = send_response_buf(st->out_fd, req_id, &b);
     bb_free(&b);
     return ok;
 }
@@ -882,7 +982,11 @@ static bool handle_driver_info(worker_state_t *st, uint32_t req_id) {
                                             core_counts);
             }
         }
-        dmabuf_supported = d->vip_create_buffer_from_fd != NULL ? 1u : 0u;
+#ifdef __linux__
+        dmabuf_supported = (d->vip_create_buffer_from_fd != NULL && st->fd_sock >= 0) ? 1u : 0u;
+#else
+        dmabuf_supported = 0u;
+#endif
     }
 
     byte_buf_t b;
@@ -901,7 +1005,7 @@ static bool handle_driver_info(worker_state_t *st, uint32_t req_id) {
         bb_put_u32(&b, core_counts[i]);
     }
     bb_put_u8(&b, dmabuf_supported);
-    bool ok = !b.oom && send_frame(st->out_fd, b.data, b.len);
+    bool ok = send_response_buf(st->out_fd, req_id, &b);
     bb_free(&b);
     return ok;
 }
@@ -929,6 +1033,7 @@ static bool load_network_from_bytes(worker_state_t *st, uint32_t req_id,
     viplite_driver_t *d = &st->drv;
     memset(slot, 0, sizeof(*slot));
     slot->in_use = true;
+    slot->prepared = false;
     slot->id = ++st->next_network_id;
     if (slot->id == 0) {
         slot->id = ++st->next_network_id;
@@ -983,18 +1088,25 @@ static bool load_network_from_bytes(worker_state_t *st, uint32_t req_id,
                           "vip_query_network(OUTPUT_COUNT) failed");
     }
 
-    char net_name[VIPLITE_NAME_BUF_SIZE];
+    if (slot->input_count > VIPLITE_MAX_TENSORS || slot->output_count > VIPLITE_MAX_TENSORS) {
+        free_network_slot(d, slot);
+        return send_error(st->out_fd, req_id, RES_ERR_LIMIT_REACHED, 0,
+                          "Network tensor count exceeds limit (256)");
+    }
+
+    char net_name[VIPLITE_NAME_STAGE_SIZE];
     memset(net_name, 0, sizeof(net_name));
     if (d->vip_query_network(slot->handle, VIP_NETWORK_PROP_NETWORK_NAME,
                              net_name) == VIP_SUCCESS) {
-        net_name[VIPLITE_NAME_BUF_SIZE - 1] = '\0';
+        net_name[sizeof(net_name) - 1] = '\0';
         snprintf(slot->name, sizeof(slot->name), "%s", net_name);
     }
 
     (void)d->vip_query_network(slot->handle, VIP_NETWORK_PROP_MEMORY_POOL_SIZE,
                                &slot->memory_pool_size);
 
-    uint8_t core_cnt = 0;
+    /* Use zeroed uint32_t so both 1-byte and 4-byte driver writes are stack-safe on LE */
+    uint32_t core_cnt = 0;
     if (d->vip_query_network(slot->handle, VIP_NETWORK_PROP_CORE_COUNT,
                              &core_cnt) == VIP_SUCCESS) {
         slot->core_count = core_cnt;
@@ -1044,13 +1156,14 @@ static bool load_network_from_bytes(worker_state_t *st, uint32_t req_id,
         return send_error(st->out_fd, req_id, RES_ERR_VIP_ERROR, vstat,
                           "vip_prepare_network failed");
     }
+    slot->prepared = true;
 
     byte_buf_t b;
     bb_init(&b);
     bb_put_u8(&b, RES_OK);
     bb_put_u32(&b, req_id);
     encode_network_info(&b, slot);
-    bool ok = !b.oom && send_frame(st->out_fd, b.data, b.len);
+    bool ok = send_response_buf(st->out_fd, req_id, &b);
     bb_free(&b);
     return ok;
 }
@@ -1100,31 +1213,44 @@ static bool handle_load_network_file(worker_state_t *st, uint32_t req_id,
                           st->drv.last_error);
     }
 
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
+    /* Open non-blocking so FIFOs or special devices never stall the worker */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
         return send_error(st->out_fd, req_id, RES_ERR_FILE_IO, 0,
                           strerror(errno));
     }
 
     struct stat fst;
-    if (fstat(fileno(fp), &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size <= 0 ||
-        (uint64_t)fst.st_size > VIPLITE_MAX_FRAME_BYTES) {
-        fclose(fp);
+    if (fstat(fd, &fst) != 0) {
+        int saved_errno = errno;
+        close(fd);
         return send_error(st->out_fd, req_id, RES_ERR_FILE_IO, 0,
-                          "Invalid or unreadable NBG file");
+                          strerror(saved_errno));
+    }
+
+    if (!S_ISREG(fst.st_mode)) {
+        close(fd);
+        return send_error(st->out_fd, req_id, RES_ERR_FILE_IO, 0,
+                          "NBG path is not a regular file");
+    }
+
+    if (fst.st_size <= 0 || (uint64_t)fst.st_size > VIPLITE_MAX_FRAME_BYTES) {
+        close(fd);
+        return send_error(st->out_fd, req_id, RES_ERR_FILE_IO, 0,
+                          "Invalid NBG file size");
     }
 
     uint32_t file_size = (uint32_t)fst.st_size;
     uint8_t *buf = (uint8_t *)malloc(file_size);
     if (!buf) {
-        fclose(fp);
+        close(fd);
         return send_error(st->out_fd, req_id, RES_ERR_OUT_OF_MEMORY, 0,
                           "Failed to allocate buffer for NBG file");
     }
 
-    size_t nread = fread(buf, 1, file_size, fp);
-    fclose(fp);
-    if (nread != file_size) {
+    int r = read_exact(fd, buf, file_size);
+    close(fd);
+    if (r != 1) {
         free(buf);
         return send_error(st->out_fd, req_id, RES_ERR_FILE_IO, 0,
                           "Short read on NBG file");
@@ -1155,7 +1281,7 @@ static bool handle_unload_network(worker_state_t *st, uint32_t req_id,
     bb_init(&b);
     bb_put_u8(&b, RES_OK);
     bb_put_u32(&b, req_id);
-    bool ok = !b.oom && send_frame(st->out_fd, b.data, b.len);
+    bool ok = send_response_buf(st->out_fd, req_id, &b);
     bb_free(&b);
     return ok;
 }
@@ -1178,7 +1304,7 @@ static bool handle_network_info(worker_state_t *st, uint32_t req_id,
     bb_put_u8(&b, RES_OK);
     bb_put_u32(&b, req_id);
     encode_network_info(&b, slot);
-    bool ok = !b.oom && send_frame(st->out_fd, b.data, b.len);
+    bool ok = send_response_buf(st->out_fd, req_id, &b);
     bb_free(&b);
     return ok;
 }
@@ -1258,7 +1384,7 @@ static bool handle_infer(worker_state_t *st, uint32_t req_id,
     viplite_driver_t *d = &st->drv;
     vip_status_t vstat = VIP_SUCCESS;
 
-    /* Pass 2: copy and flush inputs, bind inputs */
+    /* Pass 2: copy, flush BEFORE unmap, and bind inputs */
     for (uint32_t i = 0; i < in_count; i++) {
         vip_buffer_t buf = slot->inputs[i].buffer;
         if (in_lens[i] > 0) {
@@ -1270,9 +1396,18 @@ static bool handle_infer(worker_state_t *st, uint32_t req_id,
                                   "vip_map_buffer failed on input");
             }
             memcpy(ptr, in_ptrs[i], in_lens[i]);
+            if (d->vip_flush_buffer) {
+                vstat = d->vip_flush_buffer(buf, VIP_BUFFER_OPER_TYPE_FLUSH);
+                if (vstat != VIP_SUCCESS) {
+                    (void)d->vip_unmap_buffer(buf);
+                    free(in_ptrs);
+                    free(in_lens);
+                    return send_error(st->out_fd, req_id, RES_ERR_VIP_ERROR, vstat,
+                                      "vip_flush_buffer(FLUSH) failed on input");
+                }
+            }
             (void)d->vip_unmap_buffer(buf);
-        }
-        if (d->vip_flush_buffer) {
+        } else if (d->vip_flush_buffer) {
             vstat = d->vip_flush_buffer(buf, VIP_BUFFER_OPER_TYPE_FLUSH);
             if (vstat != VIP_SUCCESS) {
                 free(in_ptrs);
@@ -1309,7 +1444,7 @@ static bool handle_infer(worker_state_t *st, uint32_t req_id,
                           "vip_run_network failed");
     }
 
-    viplite_profiling_data_t prof;
+    viplite_profiling_buf_t prof;
     memset(&prof, 0, sizeof(prof));
     (void)d->vip_query_network(slot->handle, VIP_NETWORK_PROP_PROFILING, &prof);
 
@@ -1318,8 +1453,8 @@ static bool handle_infer(worker_state_t *st, uint32_t req_id,
     bb_init(&b);
     bb_put_u8(&b, RES_OK);
     bb_put_u32(&b, req_id);
-    bb_put_u32(&b, prof.inference_time);
-    bb_put_u32(&b, prof.total_cycle);
+    bb_put_u32(&b, prof.v1.inference_time);
+    bb_put_u32(&b, prof.v1.total_cycle);
     bb_put_u32(&b, slot->output_count);
 
     for (uint32_t i = 0; i < slot->output_count; i++) {
@@ -1346,35 +1481,169 @@ static bool handle_infer(worker_state_t *st, uint32_t req_id,
         }
     }
 
-    if (b.oom) {
-        bb_free(&b);
-        return send_error(st->out_fd, req_id, RES_ERR_OUT_OF_MEMORY, 0,
-                          "Out of memory building inference response");
-    }
-
-    bool ok = send_frame(st->out_fd, b.data, b.len);
+    bool ok = send_response_buf(st->out_fd, req_id, &b);
     bb_free(&b);
     return ok;
 }
 
 #ifdef __linux__
-static int dup_parent_fd(int parent_fd) {
-#if defined(__NR_pidfd_open) && defined(__NR_pidfd_getfd)
-    int pidfd = (int)syscall(__NR_pidfd_open, (int)getppid(), 0u);
-    if (pidfd < 0) {
+static int connect_fd_socket(const char *path) {
+    if (!path || path[0] == '\0') {
         return -1;
     }
-    int local_fd = (int)syscall(__NR_pidfd_getfd, pidfd, parent_fd, 0u);
-    int saved_errno = errno;
-    close(pidfd);
-    errno = saved_errno;
-    return local_fd;
-#else
-    (void)parent_fd;
-    errno = ENOSYS;
-    return -1;
-#endif
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        return -1;
+    }
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+
+    int sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (sock < 0) {
+        return -1;
+    }
+
+    for (;;) {
+        if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            return sock;
+        }
+        if (errno == EINTR && !g_terminate_requested) {
+            continue;
+        }
+        close(sock);
+        return -1;
+    }
 }
+
+static bool recv_dmabuf_fds(int fd_sock,
+                            uint32_t expected_req_id,
+                            uint32_t expected_fd_count,
+                            int *out_fds,
+                            size_t *out_fd_count,
+                            char *err_msg,
+                            size_t err_msg_size) {
+    *out_fd_count = 0;
+    if (expected_fd_count == 0) {
+        return true;
+    }
+    if (expected_fd_count > VIPLITE_MAX_DMABUF_FDS) {
+        snprintf(err_msg, err_msg_size, "DMA-BUF fd count exceeds maximum (%u)",
+                 VIPLITE_MAX_DMABUF_FDS);
+        return false;
+    }
+
+    uint8_t id_buf[4];
+    struct iovec iov;
+    memset(&iov, 0, sizeof(iov));
+    iov.iov_base = id_buf;
+    iov.iov_len = sizeof(id_buf);
+
+    union {
+        char buf[CMSG_SPACE(VIPLITE_MAX_DMABUF_FDS * sizeof(int))];
+        struct cmsghdr align;
+    } cmsg_buf;
+    memset(&cmsg_buf, 0, sizeof(cmsg_buf));
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.buf;
+    msg.msg_controllen = sizeof(cmsg_buf.buf);
+
+    ssize_t n;
+    for (;;) {
+        if (g_terminate_requested) {
+            snprintf(err_msg, err_msg_size, "Worker terminating during SCM_RIGHTS recv");
+            return false;
+        }
+        n = recvmsg(fd_sock, &msg, MSG_CMSG_CLOEXEC);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+
+    if (n <= 0) {
+        snprintf(err_msg, err_msg_size, "SCM_RIGHTS recvmsg failed: %s",
+                 n == 0 ? "socket closed" : strerror(errno));
+        return false;
+    }
+
+    size_t received = 0;
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+         cmsg != NULL;
+         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            size_t data_len = (size_t)cmsg->cmsg_len - (size_t)CMSG_LEN(0);
+            size_t n_fds = data_len / sizeof(int);
+            const unsigned char *src = CMSG_DATA(cmsg);
+            for (size_t i = 0; i < n_fds; i++) {
+                int fd_val = -1;
+                memcpy(&fd_val, src + i * sizeof(int), sizeof(int));
+                if (received < VIPLITE_MAX_DMABUF_FDS) {
+                    out_fds[received++] = fd_val;
+                } else if (fd_val >= 0) {
+                    close(fd_val);
+                }
+            }
+        }
+    }
+    *out_fd_count = received;
+
+    if (msg.msg_flags & MSG_CTRUNC) {
+        snprintf(err_msg, err_msg_size, "SCM_RIGHTS control message truncated");
+        return false;
+    }
+    if (n != 4) {
+        snprintf(err_msg, err_msg_size, "Unexpected SCM_RIGHTS payload length: %zd", n);
+        return false;
+    }
+
+    uint32_t rx_req_id = read_be32(id_buf);
+    if (rx_req_id != expected_req_id) {
+        snprintf(err_msg, err_msg_size,
+                 "SCM_RIGHTS req_id mismatch: expected %u, got %u",
+                 expected_req_id, rx_req_id);
+        return false;
+    }
+    if (received != expected_fd_count) {
+        snprintf(err_msg, err_msg_size,
+                 "SCM_RIGHTS fd count mismatch: expected %u, got %zu",
+                 expected_fd_count, received);
+        return false;
+    }
+
+    return true;
+}
+
+static bool validate_fd_size(int fd, uint32_t requested_size, char *err_msg, size_t err_msg_size) {
+    off_t orig = lseek(fd, 0, SEEK_CUR);
+    off_t real_sz = lseek(fd, 0, SEEK_END);
+    if (real_sz >= 0) {
+        if (orig >= 0) {
+            (void)lseek(fd, orig, SEEK_SET);
+        } else {
+            (void)lseek(fd, 0, SEEK_SET);
+        }
+        if ((uint64_t)requested_size > (uint64_t)real_sz) {
+            snprintf(err_msg, err_msg_size,
+                     "DMA-BUF requested size %u exceeds fd size %lld",
+                     requested_size, (long long)real_sz);
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    uint8_t kind;
+    const uint8_t *bytes;
+    uint32_t byte_len;
+    int fd;
+    uint32_t mem_size;
+} dmabuf_tensor_desc_t;
 #endif
 
 static bool handle_infer_dmabuf(worker_state_t *st, uint32_t req_id,
@@ -1385,193 +1654,422 @@ static bool handle_infer_dmabuf(worker_state_t *st, uint32_t req_id,
     return send_error(st->out_fd, req_id, RES_ERR_NOT_SUPPORTED, 0,
                       "DMA-BUF inference is only supported on Linux");
 #else
-    if (!st->drv.loaded || !st->drv.initialized) {
-        return send_error(st->out_fd, req_id, RES_ERR_LIBRARY_NOT_FOUND, 0,
-                          "VIPLite driver not initialized");
-    }
-    if (!st->drv.vip_create_buffer_from_fd) {
-        return send_error(st->out_fd, req_id, RES_ERR_NOT_SUPPORTED, 0,
-                          "vip_create_buffer_from_fd is not exported by driver");
-    }
-
     if (len < 12) {
         return send_error(st->out_fd, req_id, RES_ERR_INVALID_REQUEST, 0,
                           "Truncated infer_dmabuf request");
     }
 
     uint32_t network_id = read_be32(payload);
-    uint32_t in_count = read_be32(payload + 4);
-    size_t offset = 8;
+    uint32_t fd_count = read_be32(payload + 4);
+    uint32_t in_count = read_be32(payload + 8);
+    size_t offset = 12;
 
-    viplite_network_slot_t *slot = find_network(st, network_id);
-    if (!slot) {
-        return send_error(st->out_fd, req_id, RES_ERR_NETWORK_NOT_FOUND, 0,
-                          "Network not found");
-    }
-    if (in_count != slot->input_count) {
-        return send_error(st->out_fd, req_id, RES_ERR_INVALID_IN_COUNT, 0,
-                          "Input DMA-BUF count mismatch");
-    }
-    if (in_count > (len - offset) / 8) {
-        return send_error(st->out_fd, req_id, RES_ERR_INVALID_REQUEST, 0,
-                          "Truncated input DMA-BUF list");
+    int rx_fds[VIPLITE_MAX_DMABUF_FDS];
+    size_t rx_fd_count = 0;
+    for (size_t i = 0; i < VIPLITE_MAX_DMABUF_FDS; i++) {
+        rx_fds[i] = -1;
     }
 
-    size_t out_count_off = offset + (size_t)in_count * 8;
-    if (out_count_off + 4 > len) {
-        return send_error(st->out_fd, req_id, RES_ERR_INVALID_REQUEST, 0,
-                          "Truncated output DMA-BUF header");
-    }
-    uint32_t out_count = read_be32(payload + out_count_off);
-    if (out_count != slot->output_count) {
-        return send_error(st->out_fd, req_id, RES_ERR_INVALID_REQUEST, 0,
-                          "Output DMA-BUF count mismatch");
-    }
-    if (out_count_off + 4 + (size_t)out_count * 8 != len) {
-        return send_error(st->out_fd, req_id, RES_ERR_INVALID_REQUEST, 0,
-                          "Malformed infer_dmabuf payload size");
-    }
-
-    int *in_fds = in_count > 0 ? (int *)malloc(in_count * sizeof(int)) : NULL;
-    int *out_fds = out_count > 0 ? (int *)malloc(out_count * sizeof(int)) : NULL;
-    vip_buffer_t *in_bufs = in_count > 0 ? (vip_buffer_t *)calloc(in_count, sizeof(vip_buffer_t)) : NULL;
-    vip_buffer_t *out_bufs = out_count > 0 ? (vip_buffer_t *)calloc(out_count, sizeof(vip_buffer_t)) : NULL;
-    if ((in_count > 0 && (!in_fds || !in_bufs)) || (out_count > 0 && (!out_fds || !out_bufs))) {
-        free(in_fds);
-        free(out_fds);
-        free(in_bufs);
-        free(out_bufs);
-        return send_error(st->out_fd, req_id, RES_ERR_OUT_OF_MEMORY, 0, "Out of memory");
-    }
-    for (uint32_t i = 0; i < in_count; i++) {
-        in_fds[i] = -1;
-    }
-    for (uint32_t i = 0; i < out_count; i++) {
-        out_fds[i] = -1;
-    }
-
-    viplite_driver_t *d = &st->drv;
     uint8_t err_code = RES_OK;
     vip_status_t vstat = VIP_SUCCESS;
-    char err_msg[160] = {0};
+    char err_msg[200] = {0};
 
-    for (uint32_t i = 0; i < in_count && err_code == RES_OK; i++) {
-        int32_t pfd = read_be_i32(payload + offset + i * 8);
-        uint32_t sz = read_be32(payload + offset + i * 8 + 4);
-        if (pfd < 0 || sz < slot->inputs[i].byte_size) {
-            err_code = RES_ERR_INVALID_IN_SIZE;
-            snprintf(err_msg, sizeof(err_msg), "Invalid input DMA-BUF fd or size");
-            break;
+    dmabuf_tensor_desc_t *in_descs = NULL;
+    dmabuf_tensor_desc_t *out_descs = NULL;
+    vip_buffer_t *tmp_in_bufs = NULL;
+    vip_buffer_t *tmp_out_bufs = NULL;
+    uint32_t out_count = 0;
+    viplite_network_slot_t *slot = NULL;
+    viplite_driver_t *d = &st->drv;
+    byte_buf_t resp_buf;
+    bb_init(&resp_buf);
+
+    /*
+     * Drain SCM_RIGHTS message immediately if fd_count > 0 so the Unix socket
+     * stays strictly synchronized with the port stream even on validation errors.
+     */
+    if (fd_count > 0) {
+        if (st->fd_sock < 0) {
+            err_code = RES_ERR_NOT_SUPPORTED;
+            snprintf(err_msg, sizeof(err_msg), "DMA-BUF fd socket is not connected");
+            goto cleanup;
         }
-        int lfd = dup_parent_fd(pfd);
-        if (lfd < 0) {
+        if (!recv_dmabuf_fds(st->fd_sock, req_id, fd_count, rx_fds, &rx_fd_count,
+                             err_msg, sizeof(err_msg))) {
             err_code = RES_ERR_DMABUF_FAILED;
-            snprintf(err_msg, sizeof(err_msg), "pidfd_getfd failed: %s", strerror(errno));
-            break;
-        }
-        in_fds[i] = lfd;
-        viplite_buffer_create_params_t params = slot->inputs[i].params;
-        vstat = d->vip_create_buffer_from_fd(&params, (uint32_t)lfd, sz, &in_bufs[i]);
-        if (vstat != VIP_SUCCESS) {
-            err_code = RES_ERR_VIP_ERROR;
-            snprintf(err_msg, sizeof(err_msg), "vip_create_buffer_from_fd failed on input");
-            break;
-        }
-        if (d->vip_flush_buffer) {
-            (void)d->vip_flush_buffer(in_bufs[i], VIP_BUFFER_OPER_TYPE_FLUSH);
-        }
-        vstat = d->vip_set_input(slot->handle, i, in_bufs[i]);
-        if (vstat != VIP_SUCCESS) {
-            err_code = RES_ERR_VIP_ERROR;
-            snprintf(err_msg, sizeof(err_msg), "vip_set_input failed on DMA-BUF");
-            break;
+            goto cleanup;
         }
     }
 
-    size_t out_list_off = out_count_off + 4;
-    for (uint32_t i = 0; i < out_count && err_code == RES_OK; i++) {
-        int32_t pfd = read_be_i32(payload + out_list_off + i * 8);
-        uint32_t sz = read_be32(payload + out_list_off + i * 8 + 4);
-        if (pfd < 0 || sz < slot->outputs[i].byte_size) {
+    if (!d->loaded || !d->initialized) {
+        err_code = RES_ERR_LIBRARY_NOT_FOUND;
+        snprintf(err_msg, sizeof(err_msg), "VIPLite driver not initialized");
+        goto cleanup;
+    }
+    if (fd_count > 0 && !d->vip_create_buffer_from_fd) {
+        err_code = RES_ERR_NOT_SUPPORTED;
+        snprintf(err_msg, sizeof(err_msg),
+                 "vip_create_buffer_from_fd is not exported by driver");
+        goto cleanup;
+    }
+
+    slot = find_network(st, network_id);
+    if (!slot) {
+        err_code = RES_ERR_NETWORK_NOT_FOUND;
+        snprintf(err_msg, sizeof(err_msg), "Network not found");
+        goto cleanup;
+    }
+    if (in_count != slot->input_count) {
+        err_code = RES_ERR_INVALID_IN_COUNT;
+        snprintf(err_msg, sizeof(err_msg), "Input tensor count mismatch");
+        goto cleanup;
+    }
+
+    if (in_count > 0) {
+        in_descs = (dmabuf_tensor_desc_t *)calloc(in_count, sizeof(dmabuf_tensor_desc_t));
+        tmp_in_bufs = (vip_buffer_t *)calloc(in_count, sizeof(vip_buffer_t));
+        if (!in_descs || !tmp_in_bufs) {
+            err_code = RES_ERR_OUT_OF_MEMORY;
+            snprintf(err_msg, sizeof(err_msg), "Out of memory");
+            goto cleanup;
+        }
+    }
+
+    size_t fd_cursor = 0;
+
+    /* Pass 1a: parse and validate all inputs before touching device buffers */
+    for (uint32_t i = 0; i < in_count; i++) {
+        if (offset + 1 > len) {
             err_code = RES_ERR_INVALID_REQUEST;
-            snprintf(err_msg, sizeof(err_msg), "Invalid output DMA-BUF fd or size");
-            break;
+            snprintf(err_msg, sizeof(err_msg), "Truncated input descriptor");
+            goto cleanup;
         }
-        int lfd = dup_parent_fd(pfd);
-        if (lfd < 0) {
-            err_code = RES_ERR_DMABUF_FAILED;
-            snprintf(err_msg, sizeof(err_msg), "pidfd_getfd failed: %s", strerror(errno));
-            break;
-        }
-        out_fds[i] = lfd;
-        viplite_buffer_create_params_t params = slot->outputs[i].params;
-        vstat = d->vip_create_buffer_from_fd(&params, (uint32_t)lfd, sz, &out_bufs[i]);
-        if (vstat != VIP_SUCCESS) {
-            err_code = RES_ERR_VIP_ERROR;
-            snprintf(err_msg, sizeof(err_msg), "vip_create_buffer_from_fd failed on output");
-            break;
-        }
-        vstat = d->vip_set_output(slot->handle, i, out_bufs[i]);
-        if (vstat != VIP_SUCCESS) {
-            err_code = RES_ERR_VIP_ERROR;
-            snprintf(err_msg, sizeof(err_msg), "vip_set_output failed on DMA-BUF");
-            break;
+        uint8_t kind = payload[offset++];
+        in_descs[i].kind = kind;
+        in_descs[i].fd = -1;
+
+        if (kind == TENSOR_KIND_BINARY) {
+            if (offset + 4 > len) {
+                err_code = RES_ERR_INVALID_REQUEST;
+                snprintf(err_msg, sizeof(err_msg), "Truncated binary input header");
+                goto cleanup;
+            }
+            uint32_t blen = read_be32(payload + offset);
+            offset += 4;
+            if (blen > len - offset) {
+                err_code = RES_ERR_INVALID_REQUEST;
+                snprintf(err_msg, sizeof(err_msg), "Truncated binary input body");
+                goto cleanup;
+            }
+            if (blen != slot->inputs[i].byte_size) {
+                err_code = RES_ERR_INVALID_IN_SIZE;
+                snprintf(err_msg, sizeof(err_msg),
+                         "Input %u size mismatch: expected %u bytes, got %u",
+                         i, slot->inputs[i].byte_size, blen);
+                goto cleanup;
+            }
+            in_descs[i].bytes = payload + offset;
+            in_descs[i].byte_len = blen;
+            offset += blen;
+        } else if (kind == TENSOR_KIND_DMABUF) {
+            if (offset + 4 > len) {
+                err_code = RES_ERR_INVALID_REQUEST;
+                snprintf(err_msg, sizeof(err_msg), "Truncated input DMA-BUF descriptor");
+                goto cleanup;
+            }
+            uint32_t mem_sz = read_be32(payload + offset);
+            offset += 4;
+            if (mem_sz < slot->inputs[i].byte_size) {
+                err_code = RES_ERR_INVALID_IN_SIZE;
+                snprintf(err_msg, sizeof(err_msg),
+                         "Input %u DMA-BUF too small: expected at least %u bytes, got %u",
+                         i, slot->inputs[i].byte_size, mem_sz);
+                goto cleanup;
+            }
+            if (fd_cursor >= rx_fd_count || rx_fds[fd_cursor] < 0) {
+                err_code = RES_ERR_DMABUF_FAILED;
+                snprintf(err_msg, sizeof(err_msg), "Missing SCM_RIGHTS fd for input %u", i);
+                goto cleanup;
+            }
+            int lfd = rx_fds[fd_cursor++];
+            if (!validate_fd_size(lfd, mem_sz, err_msg, sizeof(err_msg))) {
+                err_code = RES_ERR_INVALID_IN_SIZE;
+                goto cleanup;
+            }
+            in_descs[i].fd = lfd;
+            in_descs[i].mem_size = mem_sz;
+        } else {
+            err_code = RES_ERR_INVALID_REQUEST;
+            snprintf(err_msg, sizeof(err_msg), "Unknown input tensor kind %u", kind);
+            goto cleanup;
         }
     }
 
-    viplite_profiling_data_t prof;
-    memset(&prof, 0, sizeof(prof));
-    if (err_code == RES_OK) {
-        vstat = d->vip_run_network(slot->handle);
-        if (vstat != VIP_SUCCESS) {
-            err_code = RES_ERR_VIP_ERROR;
-            snprintf(err_msg, sizeof(err_msg), "vip_run_network failed on DMA-BUF");
+    /* Pass 1b: parse and validate all outputs */
+    if (offset + 4 > len) {
+        err_code = RES_ERR_INVALID_REQUEST;
+        snprintf(err_msg, sizeof(err_msg), "Truncated output descriptor count");
+        goto cleanup;
+    }
+    out_count = read_be32(payload + offset);
+    offset += 4;
+    if (out_count != slot->output_count) {
+        err_code = RES_ERR_INVALID_REQUEST;
+        snprintf(err_msg, sizeof(err_msg), "Output tensor count mismatch");
+        goto cleanup;
+    }
+
+    if (out_count > 0) {
+        out_descs = (dmabuf_tensor_desc_t *)calloc(out_count, sizeof(dmabuf_tensor_desc_t));
+        tmp_out_bufs = (vip_buffer_t *)calloc(out_count, sizeof(vip_buffer_t));
+        if (!out_descs || !tmp_out_bufs) {
+            err_code = RES_ERR_OUT_OF_MEMORY;
+            snprintf(err_msg, sizeof(err_msg), "Out of memory");
+            goto cleanup;
+        }
+    }
+
+    for (uint32_t i = 0; i < out_count; i++) {
+        if (offset + 1 > len) {
+            err_code = RES_ERR_INVALID_REQUEST;
+            snprintf(err_msg, sizeof(err_msg), "Truncated output descriptor");
+            goto cleanup;
+        }
+        uint8_t kind = payload[offset++];
+        out_descs[i].kind = kind;
+        out_descs[i].fd = -1;
+
+        if (kind == TENSOR_KIND_BINARY) {
+            /* Output will be copied from slot->outputs[i].buffer */
+        } else if (kind == TENSOR_KIND_DMABUF) {
+            if (offset + 4 > len) {
+                err_code = RES_ERR_INVALID_REQUEST;
+                snprintf(err_msg, sizeof(err_msg), "Truncated output DMA-BUF descriptor");
+                goto cleanup;
+            }
+            uint32_t mem_sz = read_be32(payload + offset);
+            offset += 4;
+            if (mem_sz < slot->outputs[i].byte_size) {
+                err_code = RES_ERR_INVALID_REQUEST;
+                snprintf(err_msg, sizeof(err_msg),
+                         "Output %u DMA-BUF too small: expected at least %u bytes, got %u",
+                         i, slot->outputs[i].byte_size, mem_sz);
+                goto cleanup;
+            }
+            if (fd_cursor >= rx_fd_count || rx_fds[fd_cursor] < 0) {
+                err_code = RES_ERR_DMABUF_FAILED;
+                snprintf(err_msg, sizeof(err_msg), "Missing SCM_RIGHTS fd for output %u", i);
+                goto cleanup;
+            }
+            int lfd = rx_fds[fd_cursor++];
+            if (!validate_fd_size(lfd, mem_sz, err_msg, sizeof(err_msg))) {
+                err_code = RES_ERR_INVALID_REQUEST;
+                goto cleanup;
+            }
+            out_descs[i].fd = lfd;
+            out_descs[i].mem_size = mem_sz;
         } else {
-            (void)d->vip_query_network(slot->handle, VIP_NETWORK_PROP_PROFILING, &prof);
-            if (d->vip_flush_buffer) {
-                for (uint32_t i = 0; i < out_count; i++) {
-                    (void)d->vip_flush_buffer(out_bufs[i], VIP_BUFFER_OPER_TYPE_INVALIDATE);
+            err_code = RES_ERR_INVALID_REQUEST;
+            snprintf(err_msg, sizeof(err_msg), "Unknown output tensor kind %u", kind);
+            goto cleanup;
+        }
+    }
+
+    if (offset != len || fd_cursor != rx_fd_count) {
+        err_code = RES_ERR_INVALID_REQUEST;
+        snprintf(err_msg, sizeof(err_msg), "Malformed infer_dmabuf payload or unused fds");
+        goto cleanup;
+    }
+
+    /* Pass 2: prepare and bind inputs */
+    for (uint32_t i = 0; i < in_count; i++) {
+        if (in_descs[i].kind == TENSOR_KIND_BINARY) {
+            vip_buffer_t buf = slot->inputs[i].buffer;
+            if (in_descs[i].byte_len > 0) {
+                void *ptr = d->vip_map_buffer(buf);
+                if (!ptr) {
+                    err_code = RES_ERR_VIP_ERROR;
+                    vstat = -1;
+                    snprintf(err_msg, sizeof(err_msg), "vip_map_buffer failed on input");
+                    goto cleanup;
                 }
+                memcpy(ptr, in_descs[i].bytes, in_descs[i].byte_len);
+                if (d->vip_flush_buffer) {
+                    vstat = d->vip_flush_buffer(buf, VIP_BUFFER_OPER_TYPE_FLUSH);
+                    if (vstat != VIP_SUCCESS) {
+                        (void)d->vip_unmap_buffer(buf);
+                        err_code = RES_ERR_VIP_ERROR;
+                        snprintf(err_msg, sizeof(err_msg),
+                                 "vip_flush_buffer(FLUSH) failed on binary input");
+                        goto cleanup;
+                    }
+                }
+                (void)d->vip_unmap_buffer(buf);
+            } else if (d->vip_flush_buffer) {
+                vstat = d->vip_flush_buffer(buf, VIP_BUFFER_OPER_TYPE_FLUSH);
+                if (vstat != VIP_SUCCESS) {
+                    err_code = RES_ERR_VIP_ERROR;
+                    snprintf(err_msg, sizeof(err_msg),
+                             "vip_flush_buffer(FLUSH) failed on binary input");
+                    goto cleanup;
+                }
+            }
+            vstat = d->vip_set_input(slot->handle, i, buf);
+            if (vstat != VIP_SUCCESS) {
+                err_code = RES_ERR_VIP_ERROR;
+                snprintf(err_msg, sizeof(err_msg), "vip_set_input failed");
+                goto cleanup;
+            }
+        } else {
+            viplite_buffer_create_params_t params = slot->inputs[i].params;
+            vstat = d->vip_create_buffer_from_fd(&params, (uint32_t)in_descs[i].fd,
+                                                 in_descs[i].mem_size, &tmp_in_bufs[i]);
+            if (vstat != VIP_SUCCESS || !tmp_in_bufs[i]) {
+                tmp_in_bufs[i] = NULL;
+                err_code = RES_ERR_VIP_ERROR;
+                snprintf(err_msg, sizeof(err_msg), "vip_create_buffer_from_fd failed on input");
+                goto cleanup;
+            }
+            if (d->vip_flush_buffer) {
+                vstat = d->vip_flush_buffer(tmp_in_bufs[i], VIP_BUFFER_OPER_TYPE_FLUSH);
+                if (vstat != VIP_SUCCESS) {
+                    err_code = RES_ERR_VIP_ERROR;
+                    snprintf(err_msg, sizeof(err_msg),
+                             "vip_flush_buffer(FLUSH) failed on input DMA-BUF");
+                    goto cleanup;
+                }
+            }
+            vstat = d->vip_set_input(slot->handle, i, tmp_in_bufs[i]);
+            if (vstat != VIP_SUCCESS) {
+                err_code = RES_ERR_VIP_ERROR;
+                snprintf(err_msg, sizeof(err_msg), "vip_set_input failed on DMA-BUF");
+                goto cleanup;
             }
         }
     }
 
-    /* Rebind persistent network buffers before destroying temporary DMA-BUF wrappers */
-    for (uint32_t i = 0; i < in_count; i++) {
-        if (in_bufs[i]) {
-            (void)d->vip_set_input(slot->handle, i, slot->inputs[i].buffer);
-            (void)d->vip_destroy_buffer(in_bufs[i]);
-        }
-        if (in_fds[i] >= 0) {
-            close(in_fds[i]);
-        }
-    }
+    /* Pass 3: bind outputs */
     for (uint32_t i = 0; i < out_count; i++) {
-        if (out_bufs[i]) {
-            (void)d->vip_set_output(slot->handle, i, slot->outputs[i].buffer);
-            (void)d->vip_destroy_buffer(out_bufs[i]);
-        }
-        if (out_fds[i] >= 0) {
-            close(out_fds[i]);
+        if (out_descs[i].kind == TENSOR_KIND_BINARY) {
+            vstat = d->vip_set_output(slot->handle, i, slot->outputs[i].buffer);
+            if (vstat != VIP_SUCCESS) {
+                err_code = RES_ERR_VIP_ERROR;
+                snprintf(err_msg, sizeof(err_msg), "vip_set_output failed");
+                goto cleanup;
+            }
+        } else {
+            viplite_buffer_create_params_t params = slot->outputs[i].params;
+            vstat = d->vip_create_buffer_from_fd(&params, (uint32_t)out_descs[i].fd,
+                                                 out_descs[i].mem_size, &tmp_out_bufs[i]);
+            if (vstat != VIP_SUCCESS || !tmp_out_bufs[i]) {
+                tmp_out_bufs[i] = NULL;
+                err_code = RES_ERR_VIP_ERROR;
+                snprintf(err_msg, sizeof(err_msg), "vip_create_buffer_from_fd failed on output");
+                goto cleanup;
+            }
+            vstat = d->vip_set_output(slot->handle, i, tmp_out_bufs[i]);
+            if (vstat != VIP_SUCCESS) {
+                err_code = RES_ERR_VIP_ERROR;
+                snprintf(err_msg, sizeof(err_msg), "vip_set_output failed on DMA-BUF");
+                goto cleanup;
+            }
         }
     }
-    free(in_fds);
-    free(out_fds);
-    free(in_bufs);
-    free(out_bufs);
+
+    /* Execute inference */
+    vstat = d->vip_run_network(slot->handle);
+    if (vstat != VIP_SUCCESS) {
+        err_code = RES_ERR_VIP_ERROR;
+        snprintf(err_msg, sizeof(err_msg), "vip_run_network failed on DMA-BUF");
+        goto cleanup;
+    }
+
+    viplite_profiling_buf_t prof;
+    memset(&prof, 0, sizeof(prof));
+    (void)d->vip_query_network(slot->handle, VIP_NETWORK_PROP_PROFILING, &prof);
+
+    /* Invalidate outputs and encode response */
+    bb_put_u8(&resp_buf, RES_OK);
+    bb_put_u32(&resp_buf, req_id);
+    bb_put_u32(&resp_buf, prof.v1.inference_time);
+    bb_put_u32(&resp_buf, prof.v1.total_cycle);
+    bb_put_u32(&resp_buf, out_count);
+
+    for (uint32_t i = 0; i < out_count; i++) {
+        if (out_descs[i].kind == TENSOR_KIND_BINARY) {
+            vip_buffer_t buf = slot->outputs[i].buffer;
+            uint32_t out_size = slot->outputs[i].byte_size;
+            if (d->vip_flush_buffer) {
+                vstat = d->vip_flush_buffer(buf, VIP_BUFFER_OPER_TYPE_INVALIDATE);
+                if (vstat != VIP_SUCCESS) {
+                    err_code = RES_ERR_VIP_ERROR;
+                    snprintf(err_msg, sizeof(err_msg),
+                             "vip_flush_buffer(INVALIDATE) failed on binary output");
+                    goto cleanup;
+                }
+            }
+            bb_put_u8(&resp_buf, TENSOR_KIND_BINARY);
+            bb_put_u32(&resp_buf, out_size);
+            if (out_size > 0) {
+                void *ptr = d->vip_map_buffer(buf);
+                if (!ptr) {
+                    err_code = RES_ERR_VIP_ERROR;
+                    vstat = -1;
+                    snprintf(err_msg, sizeof(err_msg), "vip_map_buffer failed on output");
+                    goto cleanup;
+                }
+                bb_put_bytes(&resp_buf, ptr, out_size);
+                (void)d->vip_unmap_buffer(buf);
+            }
+        } else {
+            if (d->vip_flush_buffer) {
+                vstat = d->vip_flush_buffer(tmp_out_bufs[i], VIP_BUFFER_OPER_TYPE_INVALIDATE);
+                if (vstat != VIP_SUCCESS) {
+                    err_code = RES_ERR_VIP_ERROR;
+                    snprintf(err_msg, sizeof(err_msg),
+                             "vip_flush_buffer(INVALIDATE) failed on output DMA-BUF");
+                    goto cleanup;
+                }
+            }
+            bb_put_u8(&resp_buf, TENSOR_KIND_DMABUF);
+        }
+    }
+
+cleanup:
+    /* Rebind persistent network buffers before destroying temporary DMA-BUF wrappers */
+    if (slot && tmp_in_bufs) {
+        for (uint32_t i = 0; i < in_count; i++) {
+            if (tmp_in_bufs[i]) {
+                (void)d->vip_set_input(slot->handle, i, slot->inputs[i].buffer);
+                (void)d->vip_destroy_buffer(tmp_in_bufs[i]);
+            }
+        }
+    }
+    if (slot && tmp_out_bufs) {
+        for (uint32_t i = 0; i < out_count; i++) {
+            if (tmp_out_bufs[i]) {
+                (void)d->vip_set_output(slot->handle, i, slot->outputs[i].buffer);
+                (void)d->vip_destroy_buffer(tmp_out_bufs[i]);
+            }
+        }
+    }
+    for (size_t i = 0; i < rx_fd_count; i++) {
+        if (rx_fds[i] >= 0) {
+            close(rx_fds[i]);
+        }
+    }
+    free(in_descs);
+    free(out_descs);
+    free(tmp_in_bufs);
+    free(tmp_out_bufs);
 
     if (err_code != RES_OK) {
+        bb_free(&resp_buf);
         return send_error(st->out_fd, req_id, err_code, vstat, err_msg);
     }
 
-    byte_buf_t b;
-    bb_init(&b);
-    bb_put_u8(&b, RES_OK);
-    bb_put_u32(&b, req_id);
-    bb_put_u32(&b, prof.inference_time);
-    bb_put_u32(&b, prof.total_cycle);
-    bool ok = !b.oom && send_frame(st->out_fd, b.data, b.len);
-    bb_free(&b);
+    bool ok = send_response_buf(st->out_fd, req_id, &resp_buf);
+    bb_free(&resp_buf);
     return ok;
 #endif
 }
@@ -1584,20 +2082,39 @@ int main(int argc, char **argv) {
     bool verbose = false;
     worker_state_t st;
     memset(&st, 0, sizeof(st));
+    st.fd_sock = -1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--library-path") == 0 && i + 1 < argc) {
             snprintf(st.configured_lib_path, sizeof(st.configured_lib_path),
+                     "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--fd-socket") == 0 && i + 1 < argc) {
+            snprintf(st.fd_socket_path, sizeof(st.fd_socket_path),
                      "%s", argv[++i]);
         } else if (strcmp(argv[i], "--verbose") == 0) {
             verbose = true;
         }
     }
 
+    /* Ignore SIGPIPE and handle SIGTERM/SIGINT cleanly */
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_terminate_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGINT, &sa, NULL);
+
+#ifdef __linux__
+    /* Ensure worker terminates automatically if parent BEAM process dies */
+    (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+
     /*
      * Isolate the binary RPC output stream from STDOUT_FILENO immediately so
      * any printf() calls made inside closed-source vendor libraries cannot
-     * corrupt {:packet, 4} framing.
+     * corrupt {:packet, 4} framing. Abort startup if redirection fails.
      */
     st.in_fd = STDIN_FILENO;
     st.out_fd = dup(STDOUT_FILENO);
@@ -1606,27 +2123,35 @@ int main(int argc, char **argv) {
     }
     (void)fcntl(st.out_fd, F_SETFD, FD_CLOEXEC);
 
-    if (verbose) {
-        if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
-            int devnull = open("/dev/null", O_WRONLY);
-            if (devnull >= 0) {
-                (void)dup2(devnull, STDOUT_FILENO);
-                close(devnull);
-            }
-        }
-    } else {
-        int devnull = open("/dev/null", O_WRONLY);
+    bool stdout_redirected = false;
+    if (verbose && dup2(STDERR_FILENO, STDOUT_FILENO) >= 0) {
+        stdout_redirected = true;
+    }
+    if (!stdout_redirected) {
+        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (devnull >= 0) {
-            (void)dup2(devnull, STDOUT_FILENO);
+            if (dup2(devnull, STDOUT_FILENO) >= 0) {
+                stdout_redirected = true;
+            }
             close(devnull);
         }
     }
+    if (!stdout_redirected) {
+        close(st.out_fd);
+        return 1;
+    }
     setvbuf(stdout, NULL, _IONBF, 0);
+
+#ifdef __linux__
+    if (st.fd_socket_path[0] != '\0') {
+        st.fd_sock = connect_fd_socket(st.fd_socket_path);
+    }
+#endif
 
     uint8_t *req_buf = NULL;
     size_t req_cap = 0;
 
-    for (;;) {
+    while (!g_terminate_requested) {
         uint8_t len_hdr[4];
         int r = read_exact(st.in_fd, len_hdr, sizeof(len_hdr));
         if (r <= 0) {
@@ -1702,6 +2227,13 @@ int main(int argc, char **argv) {
                 break;
         }
 
+        /* Release large request buffers so loading big NBG models does not pin RSS */
+        if (req_cap > VIPLITE_REQ_BUF_SHRINK_THRESHOLD) {
+            free(req_buf);
+            req_buf = NULL;
+            req_cap = 0;
+        }
+
         if (!cont) {
             break;
         }
@@ -1709,6 +2241,9 @@ int main(int argc, char **argv) {
 
     free(req_buf);
     shutdown_driver(&st);
+    if (st.fd_sock >= 0) {
+        close(st.fd_sock);
+    }
     close(st.out_fd);
     return 0;
 }

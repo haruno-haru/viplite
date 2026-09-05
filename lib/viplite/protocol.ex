@@ -1,13 +1,7 @@
 defmodule Viplite.Protocol do
-  @moduledoc """
-  Binary RPC wire protocol codec between `Viplite.Worker` and `priv/viplite_port`.
+  @moduledoc false
 
-  Frames travel over an Erlang Port configured with `{:packet, 4}` (4-byte big-endian
-  length prefix). Each request begins with `<<opcode::8, req_id::32>>` and each response
-  begins with `<<status::8, req_id::32>>`.
-  """
-
-  alias Viplite.{DriverInfo, InferenceResult, Network, Status, Tensor, TensorSpec}
+  alias Viplite.{DriverInfo, Error, InferenceResult, Network, Status, Tensor, TensorSpec}
 
   @op_ping 0x01
   @op_driver_info 0x02
@@ -19,7 +13,12 @@ defmodule Viplite.Protocol do
   @op_network_info 0x08
   @op_shutdown 0x09
 
+  @kind_binary 0
+  @kind_dmabuf 1
+
   @default_device_index 0xFFFFFFFF
+  @max_frame_bytes 256 * 1024 * 1024
+  @max_dmabuf_fds 64
 
   @type op ::
           :ping
@@ -32,55 +31,55 @@ defmodule Viplite.Protocol do
           | :network_info
           | :shutdown
 
-  @doc """
-  Encodes a ping request frame.
-  """
+  @type dmabuf_input :: {:binary, binary()} | {:dmabuf, non_neg_integer(), pos_integer()}
+  @type dmabuf_output :: :binary | {:dmabuf, non_neg_integer(), pos_integer()}
+
+  @spec max_frame_bytes() :: pos_integer()
+  def max_frame_bytes, do: @max_frame_bytes
+
+  @spec max_dmabuf_fds() :: pos_integer()
+  def max_dmabuf_fds, do: @max_dmabuf_fds
+
   @spec encode_ping(non_neg_integer()) :: binary()
   def encode_ping(req_id) when is_integer(req_id) and req_id >= 0 do
     <<@op_ping::8, req_id::unsigned-big-32>>
   end
 
-  @doc """
-  Encodes a driver_info request frame.
-  """
   @spec encode_driver_info(non_neg_integer()) :: binary()
   def encode_driver_info(req_id) when is_integer(req_id) and req_id >= 0 do
     <<@op_driver_info::8, req_id::unsigned-big-32>>
   end
 
-  @doc """
-  Encodes a load_network_memory request frame.
-  """
   @spec encode_load_network_memory(
           non_neg_integer(),
           binary(),
           non_neg_integer(),
           non_neg_integer() | nil
-        ) :: binary()
+        ) :: iodata()
   def encode_load_network_memory(req_id, nbg_binary, timeout_ms \\ 0, device_index \\ nil)
       when is_integer(req_id) and is_binary(nbg_binary) and is_integer(timeout_ms) and
              timeout_ms >= 0 do
     dev_idx = if is_nil(device_index), do: @default_device_index, else: device_index
 
-    <<@op_load_network_memory::8, req_id::unsigned-big-32, timeout_ms::unsigned-big-32,
-      dev_idx::unsigned-big-32, byte_size(nbg_binary)::unsigned-big-32, nbg_binary::binary>>
+    [
+      <<@op_load_network_memory::8, req_id::unsigned-big-32, timeout_ms::unsigned-big-32,
+        dev_idx::unsigned-big-32, byte_size(nbg_binary)::unsigned-big-32>>,
+      nbg_binary
+    ]
   end
 
-  @doc """
-  Encodes a load_network_file request frame.
-  """
   @spec encode_load_network_file(
           non_neg_integer(),
           String.t(),
           non_neg_integer(),
           non_neg_integer() | nil
-        ) :: {:ok, binary()} | {:error, :invalid_path}
+        ) :: {:ok, binary()} | {:error, Error.t()}
   def encode_load_network_file(req_id, path, timeout_ms \\ 0, device_index \\ nil)
       when is_integer(req_id) and is_binary(path) and is_integer(timeout_ms) and timeout_ms >= 0 do
     path_len = byte_size(path)
 
     if path_len == 0 or path_len > 65_535 or :binary.match(path, <<0>>) != :nomatch do
-      {:error, :invalid_path}
+      {:error, Error.new(:invalid_path, nil, "Invalid or NUL-containing NBG file path")}
     else
       dev_idx = if is_nil(device_index), do: @default_device_index, else: device_index
 
@@ -90,86 +89,88 @@ defmodule Viplite.Protocol do
     end
   end
 
-  @doc """
-  Encodes an unload_network request frame.
-  """
   @spec encode_unload_network(non_neg_integer(), pos_integer()) :: binary()
   def encode_unload_network(req_id, network_id)
       when is_integer(req_id) and is_integer(network_id) and network_id > 0 do
     <<@op_unload_network::8, req_id::unsigned-big-32, network_id::unsigned-big-32>>
   end
 
-  @doc """
-  Encodes a network_info request frame.
-  """
   @spec encode_network_info(non_neg_integer(), pos_integer()) :: binary()
   def encode_network_info(req_id, network_id)
       when is_integer(req_id) and is_integer(network_id) and network_id > 0 do
     <<@op_network_info::8, req_id::unsigned-big-32, network_id::unsigned-big-32>>
   end
 
-  @doc """
-  Encodes an infer request frame.
-  """
-  @spec encode_infer(non_neg_integer(), pos_integer(), [binary()]) :: binary()
+  @spec encode_infer(non_neg_integer(), pos_integer(), [binary()]) :: iodata()
   def encode_infer(req_id, network_id, inputs)
       when is_integer(req_id) and is_integer(network_id) and network_id > 0 and is_list(inputs) do
     encoded_inputs =
       Enum.map(inputs, fn bin ->
-        <<byte_size(bin)::unsigned-big-32, bin::binary>>
+        [<<byte_size(bin)::unsigned-big-32>>, bin]
       end)
 
-    IO.iodata_to_binary([
+    [
       <<@op_infer::8, req_id::unsigned-big-32, network_id::unsigned-big-32,
         length(inputs)::unsigned-big-32>>,
       encoded_inputs
-    ])
+    ]
   end
 
-  @doc """
-  Encodes an infer_dmabuf request frame from `{fd, byte_size}` input and output lists.
-  """
-  @spec encode_infer_dmabuf(
-          non_neg_integer(),
-          pos_integer(),
-          [{non_neg_integer(), pos_integer()}],
-          [{non_neg_integer(), pos_integer()}]
-        ) :: binary()
-  def encode_infer_dmabuf(req_id, network_id, input_fds, output_fds)
+  @spec extract_dmabuf_fds([dmabuf_input()], [dmabuf_output()]) :: [non_neg_integer()]
+  def extract_dmabuf_fds(inputs, outputs) when is_list(inputs) and is_list(outputs) do
+    in_fds =
+      for {:dmabuf, fd, _sz} <- inputs do
+        fd
+      end
+
+    out_fds =
+      for {:dmabuf, fd, _sz} <- outputs do
+        fd
+      end
+
+    in_fds ++ out_fds
+  end
+
+  @spec encode_infer_dmabuf(non_neg_integer(), pos_integer(), [dmabuf_input()], [dmabuf_output()]) ::
+          iodata()
+  def encode_infer_dmabuf(req_id, network_id, inputs, outputs)
       when is_integer(req_id) and is_integer(network_id) and network_id > 0 and
-             is_list(input_fds) and is_list(output_fds) do
-    in_pairs = Enum.map(input_fds, fn {fd, sz} -> <<fd::signed-big-32, sz::unsigned-big-32>> end)
+             is_list(inputs) and is_list(outputs) do
+    fd_count = length(extract_dmabuf_fds(inputs, outputs))
 
-    out_pairs =
-      Enum.map(output_fds, fn {fd, sz} -> <<fd::signed-big-32, sz::unsigned-big-32>> end)
+    encoded_inputs =
+      Enum.map(inputs, fn
+        {:binary, bin} -> [<<@kind_binary::8, byte_size(bin)::unsigned-big-32>>, bin]
+        {:dmabuf, _fd, sz} -> <<@kind_dmabuf::8, sz::unsigned-big-32>>
+      end)
 
-    IO.iodata_to_binary([
+    encoded_outputs =
+      Enum.map(outputs, fn
+        :binary -> <<@kind_binary::8>>
+        {:dmabuf, _fd, sz} -> <<@kind_dmabuf::8, sz::unsigned-big-32>>
+      end)
+
+    [
       <<@op_infer_dmabuf::8, req_id::unsigned-big-32, network_id::unsigned-big-32,
-        length(input_fds)::unsigned-big-32>>,
-      in_pairs,
-      <<length(output_fds)::unsigned-big-32>>,
-      out_pairs
-    ])
+        fd_count::unsigned-big-32, length(inputs)::unsigned-big-32>>,
+      encoded_inputs,
+      <<length(outputs)::unsigned-big-32>>,
+      encoded_outputs
+    ]
   end
 
-  @doc """
-  Encodes a graceful shutdown request frame.
-  """
   @spec encode_shutdown(non_neg_integer()) :: binary()
   def encode_shutdown(req_id) when is_integer(req_id) and req_id >= 0 do
     <<@op_shutdown::8, req_id::unsigned-big-32>>
   end
 
-  @doc """
-  Decodes a response frame for `op`, returning `{:ok, req_id, value}` or `{:error, req_id, reason}`.
-  """
   @spec decode_response(op(), binary()) ::
           {:ok, non_neg_integer(), term()}
-          | {:error, non_neg_integer() | nil, term()}
+          | {:error, non_neg_integer() | nil, Error.t()}
   def decode_response(op, <<0::8, req_id::unsigned-big-32, payload::binary>>) do
     case decode_ok_payload(op, payload) do
       {:ok, value} -> {:ok, req_id, value}
-      {:error, reason} -> {:error, req_id, reason}
+      {:error, %Error{} = err} -> {:error, req_id, err}
     end
   end
 
@@ -183,18 +184,19 @@ defmodule Viplite.Protocol do
   end
 
   def decode_response(_op, <<_::8, req_id::unsigned-big-32, _rest::binary>>) do
-    {:error, req_id, :malformed_response}
+    {:error, req_id, Error.new(:malformed_response)}
   end
 
   def decode_response(_op, _binary) do
-    {:error, nil, :malformed_response}
+    {:error, nil, Error.new(:malformed_response)}
   end
 
-  @doc """
-  Decodes a request frame into a structured tuple (primarily useful for mock transports and tests).
-  """
-  @spec decode_request(binary()) ::
+  @spec decode_request(iodata()) ::
           {:ok, non_neg_integer(), tuple()} | {:error, :malformed_request}
+  def decode_request(frame) when is_list(frame) do
+    decode_request(IO.iodata_to_binary(frame))
+  end
+
   def decode_request(<<@op_ping::8, req_id::unsigned-big-32>>) do
     {:ok, req_id, {:ping}}
   end
@@ -243,12 +245,12 @@ defmodule Viplite.Protocol do
 
   def decode_request(
         <<@op_infer_dmabuf::8, req_id::unsigned-big-32, network_id::unsigned-big-32,
-          in_count::unsigned-big-32, rest::binary>>
+          fd_count::unsigned-big-32, in_count::unsigned-big-32, rest::binary>>
       ) do
-    with {:ok, in_fds, rest} <- decode_fd_pairs(rest, in_count, []),
+    with {:ok, inputs, rest} <- decode_dmabuf_inputs(rest, in_count, []),
          <<out_count::unsigned-big-32, rest::binary>> <- rest,
-         {:ok, out_fds, <<>>} <- decode_fd_pairs(rest, out_count, []) do
-      {:ok, req_id, {:infer_dmabuf, network_id, in_fds, out_fds}}
+         {:ok, outputs, <<>>} <- decode_dmabuf_outputs(rest, out_count, []) do
+      {:ok, req_id, {:infer_dmabuf, network_id, fd_count, inputs, outputs}}
     else
       _ -> {:error, :malformed_request}
     end
@@ -290,7 +292,7 @@ defmodule Viplite.Protocol do
          }}
 
       _ ->
-        {:error, :malformed_response}
+        {:error, Error.new(:malformed_response)}
     end
   end
 
@@ -317,18 +319,30 @@ defmodule Viplite.Protocol do
          }}
 
       _ ->
-        {:error, :malformed_response}
+        {:error, Error.new(:malformed_response)}
     end
   end
 
   defp decode_ok_payload(
          :infer_dmabuf,
-         <<time_us::unsigned-big-32, cycles::unsigned-big-32>>
+         <<time_us::unsigned-big-32, cycles::unsigned-big-32, out_count::unsigned-big-32,
+           rest::binary>>
        ) do
-    {:ok, %{inference_time_us: time_us, total_cycles: cycles}}
+    case decode_dmabuf_response_outputs(rest, out_count, []) do
+      {:ok, outputs, <<>>} ->
+        {:ok,
+         %InferenceResult{
+           outputs: outputs,
+           inference_time_us: time_us,
+           total_cycles: cycles
+         }}
+
+      _ ->
+        {:error, Error.new(:malformed_response)}
+    end
   end
 
-  defp decode_ok_payload(_op, _payload), do: {:error, :malformed_response}
+  defp decode_ok_payload(_op, _payload), do: {:error, Error.new(:malformed_response)}
 
   defp decode_network(
          <<id::unsigned-big-32, name_len::unsigned-big-16, name::binary-size(name_len),
@@ -348,11 +362,11 @@ defmodule Viplite.Protocol do
          outputs: outputs
        }}
     else
-      _ -> {:error, :malformed_response}
+      _ -> {:error, Error.new(:malformed_response)}
     end
   end
 
-  defp decode_network(_), do: {:error, :malformed_response}
+  defp decode_network(_), do: {:error, Error.new(:malformed_response)}
 
   defp decode_tensors(rest, 0, _idx, acc), do: {:ok, Enum.reverse(acc), rest}
 
@@ -366,14 +380,17 @@ defmodule Viplite.Protocol do
          <<data_fmt::unsigned-big-32, quant_fmt::unsigned-big-32, fp_pos::signed-big-32,
            scale::float-big-32, zero_point::signed-big-32, byte_size::unsigned-big-32,
            rest::binary>> <- rest do
+      quant = Tensor.quant_format_from_code(quant_fmt)
+      norm_scale = if quant in [:affine, :affine_symmetric] or scale != 0.0, do: scale, else: 1.0
+
       spec = %TensorSpec{
         index: idx,
         name: name,
         dims: dims,
         data_format: Tensor.data_format_from_code(data_fmt),
-        quant_format: Tensor.quant_format_from_code(quant_fmt),
+        quant_format: quant,
         fixed_point_pos: fp_pos,
-        scale: scale,
+        scale: norm_scale,
         zero_point: zero_point,
         byte_size: byte_size
       }
@@ -406,15 +423,55 @@ defmodule Viplite.Protocol do
 
   defp decode_binary_list(_, _, _), do: {:error, :malformed_response}
 
-  defp decode_fd_pairs(rest, 0, acc), do: {:ok, Enum.reverse(acc), rest}
+  defp decode_dmabuf_inputs(rest, 0, acc), do: {:ok, Enum.reverse(acc), rest}
 
-  defp decode_fd_pairs(
-         <<fd::signed-big-32, size::unsigned-big-32, rest::binary>>,
+  defp decode_dmabuf_inputs(
+         <<@kind_binary::8, len::unsigned-big-32, chunk::binary-size(len), rest::binary>>,
          remaining,
          acc
        ) do
-    decode_fd_pairs(rest, remaining - 1, [{fd, size} | acc])
+    decode_dmabuf_inputs(rest, remaining - 1, [{:binary, chunk} | acc])
   end
 
-  defp decode_fd_pairs(_, _, _), do: {:error, :malformed_request}
+  defp decode_dmabuf_inputs(
+         <<@kind_dmabuf::8, size::unsigned-big-32, rest::binary>>,
+         remaining,
+         acc
+       ) do
+    decode_dmabuf_inputs(rest, remaining - 1, [{:dmabuf, size} | acc])
+  end
+
+  defp decode_dmabuf_inputs(_, _, _), do: {:error, :malformed_request}
+
+  defp decode_dmabuf_outputs(rest, 0, acc), do: {:ok, Enum.reverse(acc), rest}
+
+  defp decode_dmabuf_outputs(<<@kind_binary::8, rest::binary>>, remaining, acc) do
+    decode_dmabuf_outputs(rest, remaining - 1, [:binary | acc])
+  end
+
+  defp decode_dmabuf_outputs(
+         <<@kind_dmabuf::8, size::unsigned-big-32, rest::binary>>,
+         remaining,
+         acc
+       ) do
+    decode_dmabuf_outputs(rest, remaining - 1, [{:dmabuf, size} | acc])
+  end
+
+  defp decode_dmabuf_outputs(_, _, _), do: {:error, :malformed_request}
+
+  defp decode_dmabuf_response_outputs(rest, 0, acc), do: {:ok, Enum.reverse(acc), rest}
+
+  defp decode_dmabuf_response_outputs(
+         <<@kind_binary::8, len::unsigned-big-32, chunk::binary-size(len), rest::binary>>,
+         remaining,
+         acc
+       ) do
+    decode_dmabuf_response_outputs(rest, remaining - 1, [chunk | acc])
+  end
+
+  defp decode_dmabuf_response_outputs(<<@kind_dmabuf::8, rest::binary>>, remaining, acc) do
+    decode_dmabuf_response_outputs(rest, remaining - 1, [:dmabuf | acc])
+  end
+
+  defp decode_dmabuf_response_outputs(_, _, _), do: {:error, :malformed_response}
 end

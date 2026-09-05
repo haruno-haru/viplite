@@ -18,7 +18,7 @@ defmodule Viplite.DriverInfo do
           device_count: non_neg_integer(),
           core_counts: [non_neg_integer()],
           dmabuf_supported: boolean(),
-          init_error: Status.port_error() | nil,
+          init_error: Status.error_reason() | nil,
           error_detail: String.t() | nil
         }
 
@@ -44,5 +44,47 @@ defmodule Viplite.DriverInfo do
     minor = version >>> 8 &&& 0xFF
     patch = version &&& 0xFF
     {major, minor, patch}
+  end
+
+  defimpl Inspect do
+    import Inspect.Algebra
+
+    def inspect(%Viplite.DriverInfo{loaded: true} = info, opts) do
+      ver_str =
+        case info.version_tuple do
+          {maj, min, pat} -> "v#{maj}.#{min}.#{pat}"
+          nil -> "0x" <> hex32(info.version)
+        end
+
+      cid_str = "0x" <> hex32(info.cid)
+
+      concat([
+        "#Viplite.DriverInfo<loaded: true, ",
+        ver_str,
+        ", cid: ",
+        cid_str,
+        ", devices: ",
+        Integer.to_string(info.device_count),
+        ", cores: ",
+        to_doc(info.core_counts, opts),
+        ", dmabuf: ",
+        to_doc(info.dmabuf_supported, opts),
+        ">"
+      ])
+    end
+
+    def inspect(%Viplite.DriverInfo{loaded: false} = info, opts) do
+      concat([
+        "#Viplite.DriverInfo<loaded: false, error: ",
+        to_doc(info.init_error, opts),
+        ">"
+      ])
+    end
+
+    defp hex32(val) do
+      val
+      |> Integer.to_string(16)
+      |> String.pad_leading(8, "0")
+    end
   end
 end
